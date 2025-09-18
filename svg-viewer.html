@@ -1,0 +1,667 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Zoomable SVG Viewer</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            font-family: Arial, sans-serif;
+            background: #f0f0f0;
+        }
+        
+        #svg-container {
+            width: 100vw;
+            height: 100vh;
+            cursor: grab;
+        }
+        
+        #svg-container.dragging {
+            cursor: grabbing;
+        }
+        
+        /* Style for clickable elements in SVG */
+        #svg-container a,
+        #svg-container [onclick],
+        #svg-container [data-clickable],
+        #svg-container [style*="cursor: pointer"] {
+            cursor: pointer !important;
+        }
+        
+        #svg-container a:hover,
+        #svg-container [onclick]:hover,
+        #svg-container [data-clickable]:hover {
+            opacity: 0.8;
+        }
+        
+        #controls {
+            position: fixed;
+            top: 20px;
+            left: 20px;
+            background: rgba(255, 255, 255, 0.95);
+            border: 1px solid #333;
+            border-radius: 8px;
+            padding: 15px;
+            font-size: 12px;
+            z-index: 1000;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+        }
+        
+        #zoom-indicator {
+            position: fixed;
+            top: 20px;
+            right: 20px;
+            background: rgba(255, 255, 255, 0.95);
+            border: 1px solid #333;
+            border-radius: 8px;
+            padding: 15px;
+            font-size: 14px;
+            font-weight: bold;
+            z-index: 1000;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+        }
+        
+        #file-input {
+            position: fixed;
+            bottom: 20px;
+            left: 20px;
+            background: rgba(255, 255, 255, 0.95);
+            border: 1px solid #333;
+            border-radius: 8px;
+            padding: 15px;
+            z-index: 1000;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+        }
+        
+        #file-input input[type="file"] {
+            margin-top: 10px;
+        }
+        
+        #loading {
+            position: fixed;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            background: rgba(255, 255, 255, 0.95);
+            border: 1px solid #333;
+            border-radius: 8px;
+            padding: 20px;
+            font-size: 16px;
+            z-index: 1001;
+            display: none;
+        }
+    </style>
+</head>
+<body>
+    <div id="controls">
+        <div><strong>Zoom Controls:</strong></div>
+        <div>Scroll: Zoom</div>
+        <div>+/- Keys: Zoom</div>
+        <div>Drag: Pan</div>
+        <div>0: Reset</div>
+        <div>F: Fit to screen</div>
+        <div>Arrows: Fine pan</div>
+    </div>
+    
+    <div id="zoom-indicator">Zoom: 100%</div>
+    
+    <div id="file-input">
+        <div><strong>Load SVG File:</strong></div>
+        <input type="file" id="svg-file" accept=".svg" />
+        <div style="margin-top: 10px; font-size: 11px; color: #666;">
+            Or drag and drop an SVG file anywhere
+        </div>
+        <div style="margin-top: 10px; font-size: 11px; color: #666;">
+            URL param: ?svg=https://example.com/file.svg
+        </div>
+    </div>
+    
+    <div id="loading">Loading SVG...</div>
+    
+    <svg id="svg-container" xmlns="http://www.w3.org/2000/svg" 
+         width="100%" height="100%" viewBox="0 0 1000 1000">
+      
+      <g id="content-group">
+        <!-- Default content - will be replaced when SVG is loaded -->
+        <text x="500" y="400" text-anchor="middle" font-family="Arial" font-size="24" fill="#666">
+          Load an SVG file to start zooming
+        </text>
+        <text x="500" y="450" text-anchor="middle" font-family="Arial" font-size="16" fill="#999">
+          Use the file input or drag and drop
+        </text>
+      </g>
+    </svg>
+
+    <script>
+        (function() {
+            // Configuration
+            const ZOOM_FACTOR = 1.2;
+            const MIN_ZOOM = 0.01;  // 1% for ultra-wide view
+            const MAX_ZOOM = 200;   // 20,000% zoom
+            const PAN_SPEED = 1;
+            
+            // State
+            let currentZoom = 1;
+            let panX = 0;
+            let panY = 0;
+            let isDragging = false;
+            let lastMouseX = 0;
+            let lastMouseY = 0;
+            let currentViewBox = { x: 0, y: 0, width: 1000, height: 1000 };
+            
+            // Get elements
+            const svg = document.getElementById('svg-container');
+            const contentGroup = document.getElementById('content-group');
+            const zoomIndicator = document.getElementById('zoom-indicator');
+            const fileInput = document.getElementById('svg-file');
+            const loading = document.getElementById('loading');
+            
+            // Update transform
+            function updateTransform() {
+                const transform = `translate(${panX}, ${panY}) scale(${currentZoom})`;
+                contentGroup.setAttribute('transform', transform);
+                
+                // Update zoom indicator
+                zoomIndicator.textContent = `Zoom: ${Math.round(currentZoom * 100)}%`;
+            }
+            
+            // Load SVG content from file
+            function loadSVGFile(file) {
+                loading.style.display = 'block';
+                
+                const reader = new FileReader();
+                reader.onload = function(e) {
+                    try {
+                        const parser = new DOMParser();
+                        const svgDoc = parser.parseFromString(e.target.result, 'image/svg+xml');
+                        const loadedSvg = svgDoc.documentElement;
+                        
+                        // Check for parser errors
+                        const parserError = svgDoc.querySelector('parsererror');
+                        if (parserError) {
+                            throw new Error('Invalid SVG file');
+                        }
+                        
+                        // Extract viewBox or use width/height
+                        let viewBox = loadedSvg.getAttribute('viewBox');
+                        if (!viewBox) {
+                            const width = loadedSvg.getAttribute('width') || '1000';
+                            const height = loadedSvg.getAttribute('height') || '1000';
+                            const w = parseFloat(width.replace(/[^\d.-]/g, '')) || 1000;
+                            const h = parseFloat(height.replace(/[^\d.-]/g, '')) || 1000;
+                            viewBox = `0 0 ${w} ${h}`;
+                        }
+                        
+                        // Parse viewBox
+                        const vbParts = viewBox.split(/\s+/);
+                        currentViewBox = {
+                            x: parseFloat(vbParts[0]) || 0,
+                            y: parseFloat(vbParts[1]) || 0,
+                            width: parseFloat(vbParts[2]) || 1000,
+                            height: parseFloat(vbParts[3]) || 1000
+                        };
+                        
+                        // Update main SVG viewBox
+                        svg.setAttribute('viewBox', viewBox);
+                        
+                        // Clear existing content
+                        contentGroup.innerHTML = '';
+                        
+                        // Copy all children from loaded SVG to content group
+                        Array.from(loadedSvg.children).forEach(child => {
+                            // Skip script tags for security
+                            if (child.tagName.toLowerCase() !== 'script') {
+                                const importedNode = document.importNode(child, true);
+                                contentGroup.appendChild(importedNode);
+                            }
+                        });
+                        
+                        // Reset zoom and pan
+                        currentZoom = 1;
+                        panX = 0;
+                        panY = 0;
+                        updateTransform();
+                        
+                        console.log(`Loaded SVG with viewBox: ${viewBox}`);
+                        
+                    } catch (error) {
+                        alert('Error loading SVG file: ' + error.message);
+                        console.error('SVG loading error:', error);
+                    } finally {
+                        loading.style.display = 'none';
+                    }
+                };
+                
+                reader.onerror = function() {
+                    alert('Error reading file');
+                    loading.style.display = 'none';
+                };
+                
+                reader.readAsText(file);
+            }
+            
+            // Zoom function
+            function zoom(factor, centerX = 0, centerY = 0) {
+                const newZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, currentZoom * factor));
+                
+                if (newZoom !== currentZoom) {
+                    // Get SVG coordinates
+                    const rect = svg.getBoundingClientRect();
+                    const svgX = (centerX - rect.left) / rect.width * currentViewBox.width + currentViewBox.x;
+                    const svgY = (centerY - rect.top) / rect.height * currentViewBox.height + currentViewBox.y;
+                    
+                    // Adjust pan to zoom around the specified center point
+                    const zoomChange = newZoom / currentZoom;
+                    panX = svgX - (svgX - panX) * zoomChange;
+                    panY = svgY - (svgY - panY) * zoomChange;
+                    
+                    currentZoom = newZoom;
+                    updateTransform();
+                }
+            }
+            
+            // Mouse wheel zoom
+            function handleWheel(event) {
+                event.preventDefault();
+                
+                const zoomIn = event.deltaY < 0;
+                const factor = zoomIn ? ZOOM_FACTOR : 1 / ZOOM_FACTOR;
+                
+                zoom(factor, event.clientX, event.clientY);
+            }
+            
+            // Check if element or its parents contain clickable content
+            function isClickableElement(element) {
+                while (element && element !== svg) {
+                    const tagName = element.tagName ? element.tagName.toLowerCase() : '';
+                    
+                    // Check for clickable SVG elements
+                    if (tagName === 'a' || 
+                        element.getAttribute('onclick') || 
+                        element.getAttribute('href') ||
+                        element.style.cursor === 'pointer' ||
+                        element.getAttribute('data-clickable')) {
+                        return true;
+                    }
+                    
+                    element = element.parentElement;
+                }
+                return false;
+            }
+            
+            // Mouse drag pan
+            function handleMouseDown(event) {
+                if (event.button === 0) { // Left mouse button
+                    // Check if clicking on a clickable element
+                    if (isClickableElement(event.target)) {
+                        return; // Allow the click to proceed normally
+                    }
+                    
+                    isDragging = true;
+                    lastMouseX = event.clientX;
+                    lastMouseY = event.clientY;
+                    svg.classList.add('dragging');
+                    event.preventDefault();
+                }
+            }
+            
+            function handleMouseMove(event) {
+                if (isDragging) {
+                    // Scale pan speed based on zoom level for consistent feel
+                    const scaledPanSpeed = PAN_SPEED * Math.max(1, currentZoom / 5);
+                    const deltaX = (event.clientX - lastMouseX) * scaledPanSpeed;
+                    const deltaY = (event.clientY - lastMouseY) * scaledPanSpeed;
+                    
+                    panX += deltaX;
+                    panY += deltaY;
+                    
+                    lastMouseX = event.clientX;
+                    lastMouseY = event.clientY;
+                    
+                    updateTransform();
+                    event.preventDefault();
+                }
+            }
+            
+            function handleMouseUp(event) {
+                if (event.button === 0) {
+                    isDragging = false;
+                    svg.classList.remove('dragging');
+                }
+            }
+            
+            // Handle clicks on SVG elements
+            function handleClick(event) {
+                // If we were dragging, don't process clicks
+                if (isDragging) {
+                    return;
+                }
+                
+                const target = event.target;
+                
+                // Handle <a> elements with href
+                if (target.tagName && target.tagName.toLowerCase() === 'a') {
+                    const href = target.getAttribute('href') || target.getAttribute('xlink:href');
+                    if (href) {
+                        if (href.startsWith('http') || href.startsWith('mailto:') || href.startsWith('tel:')) {
+                            window.open(href, '_blank');
+                            event.preventDefault();
+                        } else if (href.startsWith('#')) {
+                            // Internal anchor link - could scroll to element
+                            console.log('Internal link clicked:', href);
+                        }
+                        return;
+                    }
+                }
+                
+                // Handle elements with onclick
+                if (target.getAttribute('onclick')) {
+                    try {
+                        eval(target.getAttribute('onclick'));
+                    } catch (e) {
+                        console.error('Error executing onclick:', e);
+                    }
+                    return;
+                }
+                
+                // Handle custom clickable elements
+                if (target.getAttribute('data-clickable')) {
+                    const action = target.getAttribute('data-action');
+                    if (action) {
+                        console.log('Custom action clicked:', action, target);
+                        // You can add custom click handling here
+                    }
+                }
+            }
+            
+            // Keyboard controls
+            function handleKeyDown(event) {
+                const centerX = window.innerWidth / 2;
+                const centerY = window.innerHeight / 2;
+                
+                switch(event.key) {
+                    case '+':
+                    case '=':
+                        zoom(ZOOM_FACTOR, centerX, centerY);
+                        event.preventDefault();
+                        break;
+                    case '-':
+                    case '_':
+                        zoom(1 / ZOOM_FACTOR, centerX, centerY);
+                        event.preventDefault();
+                        break;
+                    case '0':
+                        // Reset zoom and pan
+                        currentZoom = 1;
+                        panX = 0;
+                        panY = 0;
+                        updateTransform();
+                        event.preventDefault();
+                        break;
+                    case 'ArrowLeft':
+                        panX += 50 * Math.max(1, currentZoom / 2);
+                        updateTransform();
+                        event.preventDefault();
+                        break;
+                    case 'ArrowRight':
+                        panX -= 50 * Math.max(1, currentZoom / 2);
+                        updateTransform();
+                        event.preventDefault();
+                        break;
+                    case 'ArrowUp':
+                        panY += 50 * Math.max(1, currentZoom / 2);
+                        updateTransform();
+                        event.preventDefault();
+                        break;
+                    case 'ArrowDown':
+                        panY -= 50 * Math.max(1, currentZoom / 2);
+                        updateTransform();
+                        event.preventDefault();
+                        break;
+                    case 'f':
+                    case 'F':
+                        // Fit to screen
+                        const scaleX = window.innerWidth / currentViewBox.width;
+                        const scaleY = window.innerHeight / currentViewBox.height;
+                        currentZoom = Math.min(scaleX, scaleY) * 0.9; // 90% to add some margin
+                        
+                        panX = (window.innerWidth / 2 - currentViewBox.width * currentZoom / 2) / currentZoom;
+                        panY = (window.innerHeight / 2 - currentViewBox.height * currentZoom / 2) / currentZoom;
+                        updateTransform();
+                        event.preventDefault();
+                        break;
+                }
+            }
+            
+            // Drag and drop support
+            function handleDragOver(event) {
+                event.preventDefault();
+                event.dataTransfer.dropEffect = 'copy';
+            }
+            
+            function handleDrop(event) {
+                event.preventDefault();
+                
+                const files = event.dataTransfer.files;
+                if (files.length > 0) {
+                    const file = files[0];
+                    if (file.type === 'image/svg+xml' || file.name.toLowerCase().endsWith('.svg')) {
+                        loadSVGFile(file);
+                    } else {
+                        alert('Please drop an SVG file');
+                    }
+                }
+            }
+            
+            // Touch support for mobile
+            let lastTouchDistance = 0;
+            
+            function getTouchDistance(touches) {
+                if (touches.length < 2) return 0;
+                const dx = touches[0].clientX - touches[1].clientX;
+                const dy = touches[0].clientY - touches[1].clientY;
+                return Math.sqrt(dx * dx + dy * dy);
+            }
+            
+            function getTouchCenter(touches) {
+                if (touches.length === 1) {
+                    return { x: touches[0].clientX, y: touches[0].clientY };
+                } else if (touches.length === 2) {
+                    return {
+                        x: (touches[0].clientX + touches[1].clientX) / 2,
+                        y: (touches[0].clientY + touches[1].clientY) / 2
+                    };
+                }
+                return { x: 0, y: 0 };
+            }
+            
+            function handleTouchStart(event) {
+                if (event.touches.length === 2) {
+                    lastTouchDistance = getTouchDistance(event.touches);
+                } else if (event.touches.length === 1) {
+                    isDragging = true;
+                    lastMouseX = event.touches[0].clientX;
+                    lastMouseY = event.touches[0].clientY;
+                }
+                event.preventDefault();
+            }
+            
+            function handleTouchMove(event) {
+                if (event.touches.length === 2) {
+                    const currentDistance = getTouchDistance(event.touches);
+                    const currentCenter = getTouchCenter(event.touches);
+                    
+                    if (lastTouchDistance > 0) {
+                        const factor = currentDistance / lastTouchDistance;
+                        zoom(factor, currentCenter.x, currentCenter.y);
+                    }
+                    
+                    lastTouchDistance = currentDistance;
+                } else if (event.touches.length === 1 && isDragging) {
+                    // Scale touch pan speed based on zoom level
+                    const scaledPanSpeed = PAN_SPEED * Math.max(1, currentZoom / 5);
+                    const deltaX = (event.touches[0].clientX - lastMouseX) * scaledPanSpeed;
+                    const deltaY = (event.touches[0].clientY - lastMouseY) * scaledPanSpeed;
+                    
+                    panX += deltaX;
+                    panY += deltaY;
+                    
+                    lastMouseX = event.touches[0].clientX;
+                    lastMouseY = event.touches[0].clientY;
+                    
+                    updateTransform();
+                }
+                event.preventDefault();
+            }
+            
+            function handleTouchEnd(event) {
+                if (event.touches.length === 0) {
+                    isDragging = false;
+                    lastTouchDistance = 0;
+                } else if (event.touches.length === 1) {
+                    lastTouchDistance = 0;
+                }
+                event.preventDefault();
+            }
+            
+            // Load SVG from URL
+            function loadSVGFromURL(url) {
+                loading.style.display = 'block';
+                
+                fetch(url)
+                    .then(response => {
+                        if (!response.ok) {
+                            throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+                        }
+                        return response.text();
+                    })
+                    .then(svgText => {
+                        try {
+                            const parser = new DOMParser();
+                            const svgDoc = parser.parseFromString(svgText, 'image/svg+xml');
+                            const loadedSvg = svgDoc.documentElement;
+                            
+                            // Check for parser errors
+                            const parserError = svgDoc.querySelector('parsererror');
+                            if (parserError) {
+                                throw new Error('Invalid SVG content');
+                            }
+                            
+                            // Extract viewBox or use width/height
+                            let viewBox = loadedSvg.getAttribute('viewBox');
+                            if (!viewBox) {
+                                const width = loadedSvg.getAttribute('width') || '1000';
+                                const height = loadedSvg.getAttribute('height') || '1000';
+                                const w = parseFloat(width.replace(/[^\d.-]/g, '')) || 1000;
+                                const h = parseFloat(height.replace(/[^\d.-]/g, '')) || 1000;
+                                viewBox = `0 0 ${w} ${h}`;
+                            }
+                            
+                            // Parse viewBox
+                            const vbParts = viewBox.split(/\s+/);
+                            currentViewBox = {
+                                x: parseFloat(vbParts[0]) || 0,
+                                y: parseFloat(vbParts[1]) || 0,
+                                width: parseFloat(vbParts[2]) || 1000,
+                                height: parseFloat(vbParts[3]) || 1000
+                            };
+                            
+                            // Update main SVG viewBox
+                            svg.setAttribute('viewBox', viewBox);
+                            
+                            // Clear existing content
+                            contentGroup.innerHTML = '';
+                            
+                            // Copy all children from loaded SVG to content group
+                            Array.from(loadedSvg.children).forEach(child => {
+                                // Skip script tags for security
+                                if (child.tagName.toLowerCase() !== 'script') {
+                                    const importedNode = document.importNode(child, true);
+                                    contentGroup.appendChild(importedNode);
+                                }
+                            });
+                            
+                            // Reset zoom and pan
+                            currentZoom = 1;
+                            panX = 0;
+                            panY = 0;
+                            updateTransform();
+                            
+                            console.log(`Loaded SVG from URL with viewBox: ${viewBox}`);
+                            
+                        } catch (error) {
+                            alert('Error parsing SVG: ' + error.message);
+                            console.error('SVG parsing error:', error);
+                        }
+                    })
+                    .catch(error => {
+                        alert('Error loading SVG from URL: ' + error.message);
+                        console.error('SVG loading error:', error);
+                    })
+                    .finally(() => {
+                        loading.style.display = 'none';
+                    });
+            }
+            
+            // Check URL parameters
+            function checkURLParams() {
+                const urlParams = new URLSearchParams(window.location.search);
+                const svgUrl = urlParams.get('svg') || urlParams.get('url');
+                
+                if (svgUrl) {
+                    console.log('Loading SVG from URL parameter:', svgUrl);
+                    loadSVGFromURL(svgUrl);
+                }
+            }
+            
+            // Initialize
+            function init() {
+                updateTransform();
+                
+                // Check for URL parameters first
+                checkURLParams();
+                
+                // File input
+                fileInput.addEventListener('change', function(event) {
+                    const file = event.target.files[0];
+                    if (file) {
+                        loadSVGFile(file);
+                    }
+                });
+                
+                // Drag and drop
+                document.addEventListener('dragover', handleDragOver);
+                document.addEventListener('drop', handleDrop);
+                
+                // Mouse events
+                svg.addEventListener('wheel', handleWheel, { passive: false });
+                svg.addEventListener('mousedown', handleMouseDown);
+                svg.addEventListener('click', handleClick);
+                document.addEventListener('mousemove', handleMouseMove);
+                document.addEventListener('mouseup', handleMouseUp);
+                
+                // Keyboard events
+                document.addEventListener('keydown', handleKeyDown);
+                
+                // Touch events
+                svg.addEventListener('touchstart', handleTouchStart, { passive: false });
+                svg.addEventListener('touchmove', handleTouchMove, { passive: false });
+                svg.addEventListener('touchend', handleTouchEnd, { passive: false });
+                
+                // Prevent context menu
+                svg.addEventListener('contextmenu', (e) => e.preventDefault());
+                
+                // Focus the document so it can receive keyboard events
+                document.body.setAttribute('tabindex', '0');
+                document.body.focus();
+            }
+            
+            // Start when DOM is ready
+            init();
+        })();
+    </script>
+</body>
+</html>
